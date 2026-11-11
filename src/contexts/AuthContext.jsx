@@ -4,6 +4,7 @@ import React, {
   useEffect,
   useState,
   useCallback,
+  useMemo,
 } from "react";
 
 import { api } from "../lib/api";
@@ -12,91 +13,122 @@ const AuthContext = createContext(null);
 
 export const useAuth = () => useContext(AuthContext);
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function clearStoredSession() {
+  try {
+    localStorage.removeItem("token");
+    localStorage.removeItem("refresh_token");
+  } catch (_) {}
+  delete api.defaults.headers.common["Authorization"];
+}
+
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [isAdmin, setIsAdmin] = useState(false); // Add this line
 
-  // Refresh logged-in user from backend using stored JWT
+  // Derived, so it can never disagree with `user`.
+  const isAdmin = useMemo(() => user?.role === "admin", [user]);
+
+  // Load the current user. ONLY a 401 means "not logged in". Timeouts, 503s
+  // and network errors (Render cold start, DB blip) keep the existing session
+  // and are retried a couple of times.
   const refresh = useCallback(async () => {
     try {
-      const { data } = await api.get("/auth/me");
-      setUser(data);
-      // Check if user has admin role
-      setIsAdmin(data?.role === "admin"); // Add this line
-    } catch (err) {
-      setUser(null);
-      setIsAdmin(false); // Add this line
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const { data } = await api.get("/auth/me");
+          setUser(data);
+          return;
+        } catch (err) {
+          if (err.response?.status === 401) {
+            setUser(null);
+            return;
+          }
+          if (attempt < 2) await sleep(1500 * (attempt + 1));
+        }
+      }
+      // Still unreachable: leave `user` as-is rather than logging out.
     } finally {
       setLoading(false);
     }
   }, []);
 
-  // On app load, check for stored token
+  // On app load, restore the session. A refresh token alone is enough: the
+  // first /auth/me will 401 and api.js will silently refresh.
   useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (!token) {
+    let token = null;
+    let refreshToken = null;
+    try {
+      token = localStorage.getItem("token");
+      refreshToken = localStorage.getItem("refresh_token");
+    } catch (_) {}
+
+    if (!token && !refreshToken) {
       setLoading(false);
       return;
     }
-    // Inject token into axios headers
-    api.defaults.headers.common["Authorization"] = `Bearer ${token}`;
+    if (token) {
+      api.defaults.headers.common["Authorization"] = `Bearer ${token}`;
+    }
     refresh();
   }, [refresh]);
 
-  // api.js dispatches this when a background token refresh fails (refresh
-  // token itself expired/revoked) - i.e. the session is genuinely over, not
-  // just a single request that 401'd. Clear state here so ProtectedRoute /
-  // AdminRoute redirect to /login on their own; no direct navigate() needed.
+  // api.js dispatches this only when /auth/refresh itself answered 401.
   useEffect(() => {
-    const handleLoggedOut = () => {
-      setUser(null);
-      setIsAdmin(false);
-    };
+    const handleLoggedOut = () => setUser(null);
     window.addEventListener("auth:logged-out", handleLoggedOut);
     return () => window.removeEventListener("auth:logged-out", handleLoggedOut);
   }, []);
 
-  // Email / password login
+  // Keep tabs in sync: another tab logging out/in or refreshing its token.
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key !== "token") return;
+      if (!e.newValue) {
+        delete api.defaults.headers.common["Authorization"];
+        setUser(null);
+      } else {
+        api.defaults.headers.common["Authorization"] = `Bearer ${e.newValue}`;
+        if (!e.oldValue) refresh(); // logged in elsewhere
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [refresh]);
+
+  // The api.js interceptor stores access + refresh tokens for these three
+  // calls, and the response already contains the user - no extra /auth/me.
   const login = async (email, password) => {
     const { data } = await api.post("/auth/login", { email, password });
-    localStorage.setItem("token", data.access_token);
-    api.defaults.headers.common["Authorization"] = `Bearer ${data.access_token}`;
-    await refresh();
+    setUser(data.user);
+    setLoading(false);
     return data;
   };
 
-  // Email / password register
   const register = async (name, email, password) => {
     const { data } = await api.post("/auth/register", { name, email, password });
-    localStorage.setItem("token", data.access_token);
-    api.defaults.headers.common["Authorization"] = `Bearer ${data.access_token}`;
-    await refresh();
+    setUser(data.user);
+    setLoading(false);
     return data;
   };
 
-  // Google login — sends the raw ID token (credential) to the backend, which
-  // verifies it with Google before trusting any claims from it, and returns
-  // our own JWT. Do NOT send client-decoded email/name/picture instead of
-  // the token: those are unverifiable claims and the backend will (correctly)
-  // reject a request that doesn't include the token itself.
+  // Send the raw Google credential; the backend verifies it with Google.
   const googleLogin = async (credential) => {
     const { data } = await api.post("/auth/google-login", { credential });
-    localStorage.setItem("token", data.access_token);
-    api.defaults.headers.common["Authorization"] = `Bearer ${data.access_token}`;
-    await refresh();
+    setUser(data.user);
+    setLoading(false);
     return data;
   };
 
-  // Logout
   const logout = async () => {
     try {
+      // The request interceptor attaches the stored refresh token so the
+      // server can revoke it even when the cookie isn't sent.
       await api.post("/auth/logout");
     } catch (_) {}
-    localStorage.removeItem("token");
-    delete api.defaults.headers.common["Authorization"];
+    clearStoredSession();
     setUser(null);
-    setIsAdmin(false); // Add this line
   };
 
   return (
@@ -104,14 +136,13 @@ export function AuthProvider({ children }) {
       value={{
         user,
         loading,
-        isAdmin, // Add this line
+        isAdmin,
         login,
         register,
         googleLogin,
         logout,
         refresh,
         setUser,
-        setIsAdmin, // Add this line
       }}
     >
       {children}
