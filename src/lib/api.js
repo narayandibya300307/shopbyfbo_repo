@@ -6,15 +6,11 @@ const BACKEND_URL =
 
 export const API = `${BACKEND_URL}/api`;
 
-// Render's free tier spins the backend down after ~15 min of inactivity.
-// The next request has to "cold start" it back up, which commonly takes
-// 30-60s. A normal request timeout is far shorter than that, so the first
-// request after any idle period looks exactly like a dead server / CORS
-// failure in the browser (net::ERR_FAILED, no CORS header on the response,
-// because there IS no response yet). NORMAL_TIMEOUT keeps everyday requests
-// snappy; COLD_START_TIMEOUT is only used for the one-time retry below.
 const NORMAL_TIMEOUT = 15000;
 const COLD_START_TIMEOUT = 60000;
+
+const TOKEN_KEY = "token";
+const REFRESH_KEY = "refresh_token";
 
 export const api = axios.create({
   baseURL: API,
@@ -22,111 +18,146 @@ export const api = axios.create({
   timeout: NORMAL_TIMEOUT,
 });
 
-// Restore token on page refresh
-const token = localStorage.getItem("token");
-if (token) {
-  api.defaults.headers.common["Authorization"] = `Bearer ${token}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readStorage(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writeStorage(key, value) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch { /* storage blocked (private mode) - session lives in memory only */ }
+}
+
+// Restore token on page load
+const initialToken = readStorage(TOKEN_KEY);
+if (initialToken) {
+  api.defaults.headers.common["Authorization"] = `Bearer ${initialToken}`;
 }
 
 let wakingToastShown = false;
 
-// Requests that must never trigger a refresh-and-retry themselves, or we'd
-// loop forever (a 401 from /auth/refresh means the session is genuinely
-// dead, not a signal to call /auth/refresh again).
 const NO_REFRESH_PATHS = ["/auth/refresh", "/auth/login", "/auth/register", "/auth/google-login"];
-
-let isRefreshing = false;
-let pendingQueue = []; // { resolve, reject, config } for requests waiting on an in-flight refresh
-
 function isAuthPath(url = "") {
   return NO_REFRESH_PATHS.some((p) => url.includes(p));
 }
 
-/**
- * Dispatched when the session is confirmed dead (refresh itself failed).
- * AuthContext listens for this to clear its user state and let the existing
- * ProtectedRoute/AdminRoute components redirect to /login declaratively -
- * api.js has no router access and shouldn't need any.
- */
-function announceLoggedOut() {
-  localStorage.removeItem("token");
+/** Save tokens from any auth response (login, register, google, refresh). */
+function storeSession(data) {
+  if (!data) return;
+  if (data.access_token) {
+    writeStorage(TOKEN_KEY, data.access_token);
+    api.defaults.headers.common["Authorization"] = `Bearer ${data.access_token}`;
+  }
+  // Fallback for browsers that block the cross-site refresh cookie
+  // (Safari ITP, Brave, Chrome third-party-cookie blocking).
+  if (data.refresh_token) writeStorage(REFRESH_KEY, data.refresh_token);
+}
+
+function clearSession() {
+  writeStorage(TOKEN_KEY, null);
+  writeStorage(REFRESH_KEY, null);
   delete api.defaults.headers.common["Authorization"];
+}
+
+/** Only called when the session is confirmed dead (refresh answered 401). */
+function announceLoggedOut() {
+  clearSession();
   window.dispatchEvent(new Event("auth:logged-out"));
 }
 
+/**
+ * Exchange the refresh token for a new pair.
+ *  - 401           -> session is dead: throw, caller logs out.
+ *  - timeout/5xx/503/network -> NOT a dead session: retry (cold starts take
+ *    30-60s), and if still failing throw WITHOUT logging out.
+ */
 async function refreshAccessToken() {
-  // Deliberately not using the shared `api` instance's interceptors here -
-  // a plain axios call avoids recursing back into this same interceptor.
-  const { data } = await axios.post(
-    `${API}/auth/refresh`,
-    {},
-    { withCredentials: true, timeout: NORMAL_TIMEOUT }
-  );
-  localStorage.setItem("token", data.access_token);
-  api.defaults.headers.common["Authorization"] = `Bearer ${data.access_token}`;
-  return data.access_token;
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const sent = readStorage(REFRESH_KEY);
+    try {
+      const { data } = await axios.post(
+        `${API}/auth/refresh`,
+        sent ? { refresh_token: sent } : {},
+        { withCredentials: true, timeout: attempt === 0 ? NORMAL_TIMEOUT : COLD_START_TIMEOUT }
+      );
+      storeSession(data);
+      return data.access_token;
+    } catch (e) {
+      lastErr = e;
+      if (e.response?.status === 401) {
+        // Another tab may have rotated the token while we were in flight.
+        const current = readStorage(REFRESH_KEY);
+        if (current && current !== sent) continue;
+        throw e;
+      }
+      await sleep(1500 * (attempt + 1));
+    }
+  }
+  throw lastErr;
 }
 
-// - 401 on a normal request: the access token (15 min lifetime) has expired.
-//   Attempt ONE silent background refresh using the refresh-token cookie; on
-//   success, retry the original request transparently (user never sees this
-//   happen: no login screen, no error, admin actions just keep working). If
-//   several requests 401 around the same time, only one refresh call is made
-//   and the rest wait on it.
-// - 401 on /auth/refresh itself (or /auth/login etc.): the session is
-//   genuinely dead (refresh token expired/revoked, or bad credentials) -
-//   clear everything and let the UI react via the auth:logged-out event.
-// - No response at all (timeout / connection failure): retry once with a
-//   much longer timeout, since Render's free tier cold-starts after ~15 min
-//   idle and a normal request timeout is far shorter than that wake-up time.
+let refreshPromise = null;
+function refreshOnce() {
+  if (!refreshPromise) {
+    refreshPromise = refreshAccessToken().finally(() => { refreshPromise = null; });
+  }
+  return refreshPromise;
+}
+
+// Logout must reach the server with the refresh token even when the cookie
+// isn't sent (cross-site blocking), or the token stays valid for 7 days.
+api.interceptors.request.use((config) => {
+  if ((config.url || "").includes("/auth/logout")) {
+    const rt = readStorage(REFRESH_KEY);
+    if (rt && !config.data) config.data = { refresh_token: rt };
+  }
+  return config;
+});
+
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const url = response.config?.url || "";
+    if (isAuthPath(url) && response.data?.access_token) storeSession(response.data);
+    if (url.includes("/auth/logout")) clearSession();
+    return response;
+  },
   async (error) => {
     const config = error.config;
+    const url = config?.url || "";
 
     if (error.response?.status === 401 && config) {
-      if (isAuthPath(config.url)) {
-        announceLoggedOut();
-        return Promise.reject(error);
-      }
+      // Wrong password etc. is just an error for the form to show.
+      if (isAuthPath(url)) return Promise.reject(error);
 
       if (config._retriedAfterRefresh) {
-        // Already retried once post-refresh and still 401 - refresh token
-        // itself must be invalid. Stop here instead of looping.
+        // Fresh token still rejected -> genuinely invalid session.
         announceLoggedOut();
         return Promise.reject(error);
       }
 
-      if (isRefreshing) {
-        // A refresh is already in flight - queue this request behind it
-        // instead of firing a second /auth/refresh call.
-        return new Promise((resolve, reject) => {
-          pendingQueue.push({ resolve, reject, config });
-        });
+      // Another request already refreshed while this one was in flight:
+      // just retry with the current token instead of refreshing again.
+      const currentAuth = api.defaults.headers.common["Authorization"];
+      const sentAuth = config.headers?.Authorization || config.headers?.authorization;
+      if (currentAuth && sentAuth && currentAuth !== sentAuth && !refreshPromise) {
+        config._retriedAfterRefresh = true;
+        config.headers.Authorization = currentAuth;
+        return api(config);
       }
 
-      isRefreshing = true;
       try {
-        await refreshAccessToken();
-        isRefreshing = false;
-
-        const queued = pendingQueue;
-        pendingQueue = [];
-        queued.forEach(({ resolve, reject, config: qConfig }) => {
-          qConfig._retriedAfterRefresh = true;
-          api(qConfig).then(resolve).catch(reject);
-        });
-
+        const newToken = await refreshOnce();
         config._retriedAfterRefresh = true;
+        config.headers.Authorization = `Bearer ${newToken}`; // the key fix
         return api(config);
       } catch (refreshError) {
-        isRefreshing = false;
-
-        const queued = pendingQueue;
-        pendingQueue = [];
-        queued.forEach(({ reject }) => reject(refreshError));
-
-        announceLoggedOut();
+        if (refreshError.response?.status === 401) {
+          announceLoggedOut();
+        }
+        // Timeout / 503 / network: keep the session, surface the original error.
         return Promise.reject(error);
       }
     }
@@ -143,7 +174,6 @@ api.interceptors.response.use(
         toast.info("Waking up the server — this can take up to a minute after inactivity.");
         setTimeout(() => { wakingToastShown = false; }, COLD_START_TIMEOUT);
       }
-
       return api(config);
     }
 
@@ -163,12 +193,6 @@ export function formatApiErrorDetail(detail) {
   return String(detail);
 }
 
-/**
- * Resolves a product image URL.
- * - If the image is a full URL (http/https) → use as-is
- * - If it starts with /uploads/ → prefix with BACKEND_URL (local upload)
- * - Otherwise → fallback placeholder
- */
 export function productImage(images) {
   const first = (images && images[0]) || "";
   if (!first) {
@@ -186,12 +210,6 @@ export const INR = (n) =>
     maximumFractionDigits: 0,
   }).format(n || 0);
 
-/**
- * List endpoints (/products, /orders, /admin/products, /admin/orders) return
- * a paginated envelope: { items, total, limit, skip, has_more }, not a bare
- * array. This normalizes either shape so callers can safely .map()/.length
- * the result without crashing if the API contract shifts.
- */
 export function unwrapList(data) {
   if (Array.isArray(data)) return data;
   if (data && Array.isArray(data.items)) return data.items;
