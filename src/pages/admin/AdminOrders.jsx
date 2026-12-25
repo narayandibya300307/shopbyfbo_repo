@@ -53,15 +53,13 @@ export default function AdminOrders() {
       await api.patch(`/admin/orders/${o.order_id}/status`, fd);
       toast.success("Status updated");
       refresh();
-    } catch { toast.error("Failed"); }
+    } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
   };
 
   const onPaymentAction = async (o, action) => {
     if (action === "reject" && !window.confirm("Reject this payment? Customer will need to re-pay.")) return;
     try {
-      const fd = new FormData();
-      fd.append("action", action);
-      await api.patch(`/admin/orders/${o.order_id}/verify-payment`, fd);
+      await api.patch(`/admin/orders/${o.order_id}/verify-payment`, { action });
       toast.success(action === "verify" ? "Payment verified — order confirmed" : "Payment rejected");
       refresh();
     } catch (e) { toast.error(e?.response?.data?.detail || "Failed"); }
