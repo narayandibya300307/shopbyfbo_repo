@@ -2,8 +2,8 @@ import React from 'react';
 import { Truck, Gift, Info } from 'lucide-react';
 
 export default function ShippingInfo({ subtotal }) {
-  const isFreeShipping = subtotal >= 999;
-  const amountNeeded = 999 - subtotal;
+  const isFreeShipping = subtotal >= 499;
+  const amountNeeded = 499 - subtotal;
   
   return (
     <div className="space-y-3">
@@ -55,13 +55,13 @@ export default function ShippingInfo({ subtotal }) {
           <div className="h-2 bg-blue-100 rounded-full overflow-hidden">
             <div 
               className="h-full bg-blue-500 rounded-full transition-all duration-500"
-              style={{ width: `${Math.min((subtotal / 999) * 100, 100)}%` }}
+              style={{ width: `${Math.min((subtotal / 499) * 100, 100)}%` }}
             />
           </div>
           <div className="flex justify-between text-[10px] text-blue-600 mt-1">
             <span>₹0</span>
             <span>₹500</span>
-            <span>₹999</span>
+            <span>₹499</span>
           </div>
         </div>
       )}
