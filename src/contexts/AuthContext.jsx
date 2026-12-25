@@ -107,7 +107,12 @@ export function AuthProvider({ children }) {
   };
 
   const register = async (name, email, password) => {
-    const { data } = await api.post("/auth/register", { name, email, password });
+    const { data } = await api.post("/auth/register", {
+      name,
+      email,
+      password,
+      confirm_password: password,
+    });
     setUser(data.user);
     setLoading(false);
     return data;
