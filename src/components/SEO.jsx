@@ -15,7 +15,7 @@ export default function SEO({
 }) {
   const fullTitle = title ? `${title} | ${SITE_NAME}` : `${SITE_NAME} — Authentic Forever Living Products India`;
   const metaDesc = description ||
-    "Buy authentic Forever Living aloe vera, bee products, nutrition and skincare in India. Transparent BV/CC pricing. Free shipping above ₹999. Trusted FBO store.";
+    "Buy authentic Forever Living aloe vera, bee products, nutrition and skincare in India. Transparent BV/CC pricing. Free shipping above ₹499. Trusted FBO store.";
   const metaImg = image || DEFAULT_IMG;
   const metaUrl = url ? `${SITE_URL}${url}` : SITE_URL;
   const metaKeywords = keywords ||
