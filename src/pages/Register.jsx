@@ -9,15 +9,28 @@ import { formatApiErrorDetail } from "../lib/api";
 import { GoogleLogin } from "@react-oauth/google";
 import SEO from "../components/SEO";
 
+// Must match RegisterRequest in the backend.
+const PASSWORD_RULE = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*(),.?":{}|<>]).{12,}$/;
+const PASSWORD_HELP =
+  "Use at least 12 characters with upper case, lower case, a number and a symbol.";
+
 export default function Register() {
   const { register, googleLogin } = useAuth();
   const navigate = useNavigate();
 
-  const [form, setForm] = useState({ name: "", email: "", password: "" });
+  const [form, setForm] = useState({ name: "", email: "", password: "", confirm: "" });
   const [loading, setLoading] = useState(false);
 
   const onSubmit = async (e) => {
     e.preventDefault();
+    if (!PASSWORD_RULE.test(form.password)) {
+      toast.error(PASSWORD_HELP);
+      return;
+    }
+    if (form.password !== form.confirm) {
+      toast.error("Passwords do not match");
+      return;
+    }
     setLoading(true);
     try {
       await register(form.name, form.email, form.password);
@@ -92,14 +105,25 @@ export default function Register() {
               />
             </div>
             <div>
-              <Label className="mb-1.5 block text-xs">Password (min 6)</Label>
+              <Label className="mb-1.5 block text-xs">Password</Label>
               <Input
                 type="password"
                 required
-                minLength={6}
+                minLength={12}
                 value={form.password}
                 onChange={(e) => setForm({ ...form, password: e.target.value })}
                 data-testid="register-password"
+              />
+              <p className="mt-1 text-xs text-muted-foreground">{PASSWORD_HELP}</p>
+            </div>
+            <div>
+              <Label className="mb-1.5 block text-xs">Confirm password</Label>
+              <Input
+                type="password"
+                required
+                value={form.confirm}
+                onChange={(e) => setForm({ ...form, confirm: e.target.value })}
+                data-testid="register-confirm-password"
               />
             </div>
             <button
